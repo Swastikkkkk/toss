@@ -1,3 +1,4 @@
+import json
 import asyncio
 import os
 
@@ -94,13 +95,13 @@ async def test_peers_are_announced(hub):
 async def test_hub_never_sees_plaintext(hub, monkeypatch):
     """The relay should move sealed envelopes it cannot read."""
     seen = []
-    original = hub._broadcast
+    original = hub._broadcast_raw
 
-    async def spy(msg, skip=None):
-        seen.append(msg)
-        return await original(msg, skip=skip)
+    def spy(raw, skip=None):
+        seen.append(json.loads(raw))
+        return original(raw, skip=skip)
 
-    monkeypatch.setattr(hub, "_broadcast", spy)
+    monkeypatch.setattr(hub, "_broadcast_raw", spy)
     async with Client(hub.url, hub.code, name="laptop") as a, \
                Client(hub.url, hub.code, name="phone") as b:
         received = asyncio.create_task(anext(b.listen()))
@@ -171,3 +172,39 @@ def test_qr_fragment_carries_the_same_key_the_hub_uses():
     assert raw == derive_key("amber-fox-tiger-reef", h.salt)
     assert q["code"][0] == "amber-fox-tiger-reef"
     assert q["h"][0].endswith(".local")
+
+
+async def test_a_sleeping_phone_does_not_stall_everyone_else(hub):
+    """A device that stops reading (phone wifi asleep) must not block the
+    relay for the others, or the laptop's own link times out."""
+    import os
+    import websockets
+    from toss.crypto import proof, unb64
+    sleepy = await websockets.connect(hub.url.replace("http", "ws"), max_size=None)
+    hello = json.loads(await sleepy.recv())
+    await sleepy.send(json.dumps({"t": "auth", "name": "sleepy",
+                                  "proof": proof(hub.key, unb64(hello["challenge"]))}))
+    await sleepy.recv()
+    sleepy.transport.pause_reading()
+    async with Client(hub.url, hub.code, name="laptop") as a, \
+               Client(hub.url, hub.code, name="phone") as b:
+        async def wait_for_note():
+            async for item in b.listen():
+                if item.get("data") == "still fast":
+                    return True
+        got = asyncio.create_task(wait_for_note())
+        await a.send_file(os.urandom(12 * 1024 * 1024), name="big.bin")
+        await a.send_text("still fast")
+        assert await asyncio.wait_for(got, 10)
+    sleepy.transport.close()
+
+
+async def test_listen_skips_a_message_it_cannot_open(hub):
+    async with Client(hub.url, hub.code, name="laptop") as a, \
+               Client(hub.url, hub.code, name="phone") as b:
+        got = asyncio.create_task(anext(b.listen()))
+        await asyncio.sleep(0.1)
+        await a.ws.send(json.dumps({"t": "item", "iv": "AAAAAAAAAAAAAAAA", "ct": "bm9wZQ=="}))
+        await a.send_text("the real one")
+        item = await asyncio.wait_for(got, 5)
+        assert item["data"] == "the real one"

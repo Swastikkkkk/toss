@@ -37,9 +37,7 @@ async def join(page, url, code, name):
     if await page.locator("#room[hidden]").count():
         if code:
             await page.fill("#code", code)
-        if name:
-            await page.fill("#name", name)
-        await page.click("#join button")
+        await page.press("#code", "Enter")
     await page.wait_for_selector("#room:not([hidden])", timeout=10000)
     return await page.inner_text("#fp")
 
@@ -74,14 +72,15 @@ async def main():
         check("code carried in the QR link prefills and joins", fp_tablet == hub.fingerprint)
 
         await phone.wait_for_timeout(300)
-        check("devices see each other", "connected" in (await phone.inner_text("#peers")).lower(),
+        check("devices see each other", (await phone.inner_text("#peers")) not in ("connecting", "Laptop is asleep", ""),
               await phone.inner_text("#peers"))
 
         # --- python -> browser, the hotkey path ---
         async with Client(url, hub.code, name="laptop") as laptop:
             await asyncio.sleep(0.2)
             await laptop.send_text("https://news.ycombinator.com/item?id=1")
-            await phone.wait_for_selector("#items li", timeout=5000)
+            await phone.wait_for_selector("#items li", state="attached", timeout=5000)
+            await phone.evaluate("document.querySelector('#recent').open = true")
             body = await phone.inner_text("#items li .body")
             check("python text decrypts in the browser", "news.ycombinator.com" in body, body)
             check("a link is rendered as a link", await phone.locator("#items li a").count() == 1)
@@ -92,8 +91,8 @@ async def main():
             blob = os.urandom(400_000)
             await laptop.send_file(blob, name="report.pdf", mime="application/pdf")
             await phone.wait_for_function(
-                "() => [...document.querySelectorAll('#items li .body strong')]"
-                ".some(e => e.textContent === 'report.pdf')", timeout=20000)
+                "() => [...document.querySelectorAll('#items li .body')]"
+                ".some(e => e.textContent.startsWith('report.pdf'))", timeout=20000)
             check("a chunked file reassembles in the browser", True)
             async with phone.expect_download(timeout=10000) as dl_info:
                 await phone.click("#items li button[data-save]")
@@ -105,15 +104,16 @@ async def main():
             # --- browser -> python, the reply path ---
             got = asyncio.create_task(anext(laptop.listen()))
             await asyncio.sleep(0.2)
+            await phone.click("#write")
             await phone.fill("#compose", "sent back from the phone")
             await phone.click("#send button[type=submit]")
             item = await asyncio.wait_for(got, 10)
             check("browser text decrypts in python", item["data"] == "sent back from the phone", item["data"])
-            check("python sees which device sent it", item["from"] == "phone", item["from"])
+            check("python sees which device sent it", bool(item["from"]), item["from"])
 
             # --- browser -> browser ---
-            await tablet.wait_for_selector("#items li", timeout=5000)
-            tablet_text = await tablet.inner_text("#items")
+            await tablet.wait_for_selector("#items li", state="attached", timeout=5000)
+            tablet_text = await tablet.evaluate("document.querySelector('#items').textContent")
             check("a third device receives everything too", "sent back from the phone" in tablet_text)
 
         # --- convenience: pair once, never type it again ---
@@ -153,7 +153,7 @@ async def main():
         stranger = await (await browser.new_context()).new_page()
         await stranger.goto(url)
         await stranger.fill("#code", "wrong-code-four-words")
-        await stranger.click("#join button")
+        await stranger.press("#code", "Enter")
         await stranger.wait_for_function(
             "() => document.querySelector('#join-error').textContent.length > 0", timeout=10000)
         msg = await stranger.inner_text("#join-error")

@@ -7,6 +7,7 @@ import os
 import ssl
 
 import websockets
+from cryptography.exceptions import InvalidTag
 
 from .crypto import b64, derive_key, fingerprint, open_sealed, proof, seal, unb64
 
@@ -27,6 +28,7 @@ class Client:
         self.fingerprint = None
         self.on_item = None
         self.quiet = quiet
+        self.peers = []
 
     async def __aenter__(self):
         await self.connect()
@@ -68,6 +70,11 @@ class Client:
         if self.ws:
             await self.ws.close()
 
+    @property
+    def open(self) -> bool:
+        from websockets.protocol import State
+        return bool(self.ws) and self.ws.state is State.OPEN
+
     async def send_text(self, text: str, sync: bool = False):
         # sync marks an automatic clipboard copy, so the phone can pin it
         body = {"kind": "text", "data": text, "sync": sync}
@@ -75,7 +82,11 @@ class Client:
 
     async def send_file(self, path, name: str | None = None, mime: str = "application/octet-stream",
                         sync: bool = False):
-        data = path if isinstance(path, (bytes, bytearray)) else open(path, "rb").read()
+        if isinstance(path, (bytes, bytearray)):
+            data = path
+        else:
+            # off the event loop: the hub runs in the same loop on the laptop
+            data = await asyncio.to_thread(lambda: open(path, "rb").read())
         name = name or (getattr(path, "name", None) or str(path).split("/")[-1].split("\\")[-1])
         ident = b64(os.urandom(9))
         total = max(1, -(-len(data) // CHUNK))
@@ -88,29 +99,35 @@ class Client:
         return total
 
     async def listen(self, peers=False):
-        """Yield items other devices send. Files arrive reassembled."""
+        """Yield items other devices send. Files arrive reassembled.
+        One bad or foreign message is skipped, never fatal."""
         pending: dict[str, dict] = {}
         async for raw in self.ws:
-            msg = json.loads(raw)
-            kind = msg.get("t")
-            if kind in ("joined", "left") and peers:
-                peer = msg.get("peer") or {}
-                yield {"kind": "peer", "event": kind, "from": peer.get("name"), "local": bool(peer.get("local"))}
-            elif kind == "item":
-                payload = open_sealed(self.key, msg)
-                payload["from"] = (msg.get("from") or {}).get("name")
-                payload["local"] = bool((msg.get("from") or {}).get("local"))
-                yield payload
-            elif kind == "chunk":
-                entry = pending.setdefault(msg["id"], {"parts": {}, "n": msg["n"]})
-                entry["parts"][msg["i"]] = open_sealed(self.key, msg, raw=True)
-                if len(entry["parts"]) == entry["n"]:
-                    pending.pop(msg["id"])
-                    body = b"".join(entry["parts"][i] for i in range(entry["n"]))
-                    yield {
-                        "kind": "file", "name": msg.get("name", "file"),
-                        "mime": msg.get("mime"), "bytes": body,
-                        "sync": bool(msg.get("sync")),
-                        "from": (msg.get("from") or {}).get("name"),
-                        "local": bool((msg.get("from") or {}).get("local")),
-                    }
+            try:
+                msg = json.loads(raw)
+                kind = msg.get("t")
+                sender = msg.get("from") or {}
+                if kind in ("joined", "left") and peers:
+                    peer = msg.get("peer") or {}
+                    yield {"kind": "peer", "event": kind, "from": peer.get("name"), "local": bool(peer.get("local"))}
+                elif kind == "item":
+                    payload = open_sealed(self.key, msg)
+                    payload["from"] = sender.get("name")
+                    payload["local"] = bool(sender.get("local"))
+                    yield payload
+                elif kind == "chunk":
+                    n = int(msg["n"])
+                    entry = pending.setdefault(msg["id"], {"parts": {}, "n": n})
+                    entry["parts"][int(msg["i"])] = open_sealed(self.key, msg, raw=True)
+                    if len(entry["parts"]) >= entry["n"]:
+                        pending.pop(msg["id"])
+                        body = b"".join(entry["parts"][i] for i in range(entry["n"]))
+                        yield {
+                            "kind": "file", "name": msg.get("name", "file"),
+                            "mime": msg.get("mime"), "bytes": body,
+                            "sync": bool(msg.get("sync")),
+                            "from": sender.get("name"),
+                            "local": bool(sender.get("local")),
+                        }
+            except (ValueError, KeyError, TypeError, AttributeError, InvalidTag):
+                continue

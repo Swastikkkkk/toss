@@ -9,7 +9,7 @@ const dec = new TextDecoder();
 
 const $ = (s) => document.querySelector(s);
 const state = { ws: null, key: null, code: null, name: null, me: null, peers: [],
-                pending: new Map(), retry: 0, giveUp: false };
+                pending: new Map(), retry: 0, giveUp: false, lastHeard: 0, chain: Promise.resolve() };
 
 const store = {
   get(k) { try { return localStorage.getItem("toss-" + k); } catch { return null; } },
@@ -18,6 +18,17 @@ const store = {
 };
 
 import { gcm, pbkdf2Async, hmac, sha256 } from "./vendor-crypto.js";
+
+/* A stable id for this device, so the hub never replays our own sends back. */
+function deviceId() {
+  let id = store.get("device");
+  if (!id) {
+    const r = crypto.getRandomValues(new Uint8Array(9));
+    id = [...r].map((b) => b.toString(16).padStart(2, "0")).join("");
+    store.set("device", id);
+  }
+  return id;
+}
 import { app } from "./native.js";
 
 /* Where the hub is. A browser page came from the hub, so it is wherever the
@@ -129,11 +140,19 @@ function connect(code, name) {
   return new Promise((resolve, reject) => {
     const proto = !app && location.protocol === "https:" ? "wss:" : "ws:";
     if (!hubHost()) return reject(new Error("Scan the QR on your laptop first."));
+    // a new socket replaces the old one; the old one must not keep firing
+    const old = state.ws;
+    if (old) { old.onclose = old.onmessage = old.onerror = null; try { old.close(); } catch {} }
     const ws = new WebSocket(`${proto}//${hubHost()}/`);
     let settled = false;
+    // a socket that never says hello is as good as dead (phones on flaky wifi)
+    const giveUpTimer = setTimeout(() => { if (!settled) { try { ws.close(); } catch {} } }, 12000);
 
     ws.onmessage = async (ev) => {
-      const msg = JSON.parse(ev.data);
+      if (state.ws !== ws) return;
+      state.lastHeard = Date.now();
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.t === "hello") {
         try {
           state.key = await deriveKey(code, msg.salt, msg.iterations);
@@ -141,23 +160,28 @@ function connect(code, name) {
           const seen = had === null ? null : had === msg.epoch ? Number(store.get("seq") || 0) : 0;
           if (store.get("epoch") !== msg.epoch) { store.set("epoch", msg.epoch || ""); store.set("seq", "0"); }
           ws.send(JSON.stringify({ t: "auth", name, proof: await proof(state.key, msg.challenge),
-                                   since: seen, epoch: msg.epoch }));
+                                   since: seen, epoch: msg.epoch, device: deviceId() }));
         } catch (err) { reject(err); }
       } else if (msg.t === "ready") {
         state.me = msg.you;
         state.peers = msg.peers;
         settled = true;
+        state.joined = ws;
+        clearTimeout(giveUpTimer);
         state.prekeyUsed = null;
         const fp = await fingerprint(state.key);
         const fpEl = $("#fp");
         if (fpEl) fpEl.textContent = fp;
         resolve({ fingerprint: fp, hub: msg.fingerprint, peers: msg.peers });
-      } else {
-        handle(msg);
+      } else if (msg.t !== "pong" && state.joined === ws) {
+        // one at a time and in order; a bad message is skipped, never fatal
+        state.chain = state.chain.then(() => handle(msg)).catch((err) => console.warn("toss: skipped a message:", err));
       }
     };
 
     ws.onclose = (ev) => {
+      clearTimeout(giveUpTimer);
+      if (state.ws !== ws) return;
       if (!settled && ev.code === 4001 && state.prekeyUsed) {
         store.drop(state.prekeyUsed.cacheId);
         state.prekeyUsed = null;
@@ -170,7 +194,7 @@ function connect(code, name) {
         onDisconnected();
       }
     };
-    ws.onerror = () => { if (!settled) reject(new Error("Could not reach the hub on this network.")); };
+    ws.onerror = () => { if (state.ws === ws && !settled) reject(new Error("Could not reach the hub on this network.")); };
     state.ws = ws;
   });
 }
@@ -191,8 +215,9 @@ async function handle(msg) {
     const part = await unseal(state.key, msg);
     let entry = state.pending.get(msg.id);
     if (!entry) { entry = { parts: new Array(msg.n), got: 0 }; state.pending.set(msg.id, entry); }
+    // a reconnect replays a file from its first chunk, so count each part once
+    if (!entry.parts[msg.i]) entry.got++;
     entry.parts[msg.i] = part;
-    entry.got++;
     progress(msg.id, entry.got, msg.n, msg.name);
     if (entry.got === msg.n) {
       state.pending.delete(msg.id);
@@ -236,24 +261,52 @@ const isIOS = () => /iPhone|iPad|iPod/i.test(navigator.userAgent)
 
 /* ---------- sending ---------- */
 
+const isOpen = () => !!(state.ws && state.ws.readyState === 1 && state.key && state.joined === state.ws);
+
+/* Wait briefly for the socket to come back instead of throwing a send away. */
+async function online(ms = 8000) {
+  if (isOpen()) return true;
+  if (state.code && !state.giveUp) { state.retry = 0; reconnect(); }
+  for (let t = 0; t < ms && !isOpen(); t += 100) await new Promise((r) => setTimeout(r, 100));
+  if (!isOpen()) toast("Not connected to your laptop");
+  return isOpen();
+}
+
 async function sendText(text) {
+  if (!(await online())) return false;
   const body = enc.encode(JSON.stringify({ kind: "text", data: text, at: Date.now() }));
   state.ws.send(JSON.stringify({ t: "item", ...(await seal(state.key, body)) }));
   addItem({ kind: "text", data: text, mine: true });
+  return true;
 }
 
+/* Chunks go out as fast as the wifi takes them, not faster: past a few MB of
+   unsent buffer we wait, and we yield between chunks so the page never
+   freezes while encrypting a big video. */
 async function sendFile(file, sync = false) {
+  if (!(await online())) return false;
   const id = bytesToB64(crypto.getRandomValues(new Uint8Array(9)));
   const buf = new Uint8Array(await file.arrayBuffer());
   const n = Math.max(1, Math.ceil(buf.length / CHUNK));
+  const ws = state.ws;
   for (let i = 0; i < n; i++) {
+    while (ws.readyState === 1 && ws.bufferedAmount > 4 * 1024 * 1024) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    if (ws.readyState !== 1 || ws !== state.ws) {
+      progress(id, n, n, file.name);
+      toast(`Lost the connection, ${file.name} was not sent`);
+      return false;
+    }
     const env = await seal(state.key, buf.subarray(i * CHUNK, (i + 1) * CHUNK));
-    state.ws.send(JSON.stringify({
+    ws.send(JSON.stringify({
       t: "chunk", id, i, n, name: file.name, mime: file.type || "application/octet-stream", sync, ...env,
     }));
     progress(id, i + 1, n, file.name);
+    if (n > 1) await new Promise((r) => setTimeout(r, 0));
   }
   addItem({ kind: "file", name: file.name, mime: file.type, bytes: buf, mine: true });
+  return true;
 }
 
 /* ---------- ui ---------- */
@@ -460,7 +513,10 @@ async function sendMyClipboard() {
 
 function addItem(item) {
   items.unshift(item);
-  if (items.length > 30) items.length = 30;
+  while (items.length > 30) {
+    const gone = items.pop();
+    if (gone.url) URL.revokeObjectURL(gone.url);
+  }
   renderItems();
   if (item.mine) return sent(item);
   if (item.quiet) return;
@@ -542,14 +598,27 @@ function toast(text) {
 }
 
 /* A big file shows a thin bar under the rings instead of a stream of toasts. */
+const IDLE_HINT = () => $("#idle-hint").dataset.text || ($("#idle-hint").dataset.text = $("#idle-hint").textContent);
+let xferShown = null;
 function progress(id, done, total, name) {
   if (total <= 1) return;
+  IDLE_HINT();
   const pct = Math.round((done / total) * 100);
-  $("#idle").hidden = false;
-  $("#latest").hidden = true;
-  $("#xfer").hidden = done >= total;
-  $("#xfer").firstElementChild.style.width = `${pct}%`;
-  $("#idle-hint").textContent = done >= total ? "Done" : `${name}  ·  ${pct}%`;
+  const hint = $("#idle-hint");
+  if (done < total) {
+    if (xferShown === null) xferShown = { latest: !$("#latest").hidden };
+    $("#idle").hidden = false;
+    $("#latest").hidden = true;
+    $("#xfer").hidden = false;
+    $("#xfer").firstElementChild.style.width = `${pct}%`;
+    hint.textContent = `${name}  ·  ${pct}%`;
+    return;
+  }
+  // done: put the screen back the way it was; an arrival then takes over
+  $("#xfer").hidden = true;
+  hint.textContent = hint.dataset.text;
+  if (xferShown && xferShown.latest && latestClip) { $("#latest").hidden = false; $("#idle").hidden = true; }
+  xferShown = null;
 }
 
 /* The page lives on a phone that sleeps, so dropping the socket is normal and
@@ -585,6 +654,25 @@ async function reconnect() {
     state.connecting = false;
   }
   if (again) reconnect();
+}
+
+/* Drop the current socket, dead or not, and rejoin right away. */
+function forceReconnect() {
+  const ws = state.ws;
+  if (ws) { ws.onclose = ws.onmessage = ws.onerror = null; try { ws.close(); } catch {} }
+  state.ws = null;
+  if (state.code && !state.giveUp) { state.retry = 0; onDisconnected(); }
+}
+
+/* Coming back to the page: a socket can claim to be open while the phone's
+   wifi was off. Ask the hub, and if it does not answer fast, rejoin. */
+function checkAlive() {
+  if (!state.code || state.giveUp) return;
+  if (!state.ws || state.ws.readyState > 1) { state.retry = 0; reconnect(); return; }
+  if (!isOpen()) return;   // still joining
+  const asked = Date.now();
+  try { state.ws.send(JSON.stringify({ t: "ping" })); } catch { forceReconnect(); return; }
+  setTimeout(() => { if (state.lastHeard < asked && state.ws && isOpen()) forceReconnect(); }, 2500);
 }
 
 function onDisconnected() {
@@ -623,7 +711,7 @@ function closeSheet() { $("#sheet").hidden = true; $("#sheet-bg").hidden = true;
 
 /** Straight into the room and connect. With a remembered code there is no
     pairing screen, no button and no wait. */
-async function enter(code) {
+async function enter(code, joined = false) {
   state.code = code;
   state.name = store.get("name") || guessName();
   state.giveUp = false;
@@ -633,10 +721,17 @@ async function enter(code) {
   renderItems();
   fillBridge();
   if (!state.pinging) {
-    // keep phones from dozing the socket off
-    state.pinging = setInterval(() => { try { state.ws.send(JSON.stringify({ t: "ping" })); } catch {} }, 15000);
+    // Keep phones from dozing the socket off, and notice a socket that died
+    // without closing (very common after a phone sleeps): if the hub has been
+    // silent through two pings, drop it and rejoin instead of looking connected.
+    state.pinging = setInterval(() => {
+      if (!isOpen()) return;
+      try { state.ws.send(JSON.stringify({ t: "ping" })); } catch {}
+      if (Date.now() - state.lastHeard > 32000) forceReconnect();
+    }, 15000);
   }
-  await reconnect();
+  if (joined && isOpen()) renderPeers();
+  else await reconnect();
   if (state.ws && state.ws.readyState === 1) {
     store.set("name", state.name);
     store.set("code", code);   // so you never type it twice
@@ -659,9 +754,7 @@ function init() {
     try {
       state.name = store.get("name") || guessName();
       await connect(code, state.name);   // a wrong code fails here, on the pairing screen
-      state.ws.onclose = null;
-      try { state.ws.close(); } catch {}
-      await enter(code);
+      await enter(code, true);           // and the socket that just joined is kept
     } catch (err) {
       $("#join-error").textContent = err.message;
     } finally {
@@ -676,10 +769,7 @@ function init() {
   $("#forget").addEventListener("click", () => forget("Laptop forgotten. Scan its QR to pair again."));
 
   // Coming back after the phone slept should just work, instantly.
-  const revive = () => {
-    const dead = !state.ws || state.ws.readyState > 1;
-    if (dead && state.code && !state.giveUp) { state.retry = 0; reconnect(); }
-  };
+  const revive = () => checkAlive();
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") revive(); });
   window.addEventListener("pageshow", revive);
   window.addEventListener("online", revive);
@@ -856,10 +946,7 @@ function boot() {
     // Share a photo, a link or a file to toss from any app: it just goes.
     app.onShared(async ({ texts, files }) => {
       // the app may have been cold-started by the share, so wait to be connected
-      for (let i = 0; i < 100 && !(state.ws && state.ws.readyState === 1 && state.key); i++) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      if (!(state.ws && state.ws.readyState === 1)) return toast("Not connected to your laptop yet");
+      if (!(await online(10000))) return;
       for (const t of texts) await sendText(t);
       for (const f of files) await sendFile(f);
     });

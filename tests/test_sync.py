@@ -1,3 +1,4 @@
+import json
 """Clipboard sync: the protocol, and a guard against the bug that broke it.
 
 The Windows clipboard itself cannot run here, so it was tested on a real
@@ -37,13 +38,13 @@ async def test_an_ordinary_send_is_not_marked_as_sync(hub):
 
 async def test_sync_text_is_still_encrypted_on_the_wire(hub, monkeypatch):
     seen = []
-    original = hub._broadcast
+    original = hub._broadcast_raw
 
-    async def spy(msg, skip=None):
-        seen.append(msg)
-        return await original(msg, skip=skip)
+    def spy(raw, skip=None):
+        seen.append(json.loads(raw))
+        return original(raw, skip=skip)
 
-    monkeypatch.setattr(hub, "_broadcast", spy)
+    monkeypatch.setattr(hub, "_broadcast_raw", spy)
     async with Client(hub.url, hub.code, name="laptop") as laptop, \
                Client(hub.url, hub.code, name="phone") as phone:
         got = asyncio.create_task(anext(phone.listen()))

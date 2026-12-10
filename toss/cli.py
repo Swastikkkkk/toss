@@ -177,13 +177,13 @@ async def cmd_serve(args):
 
     if want_hotkey or want_sync:
         await asyncio.sleep(0.4)
-        sender = Client(f"{scheme}://127.0.0.1:{args.port}", hub.code, name=args.name,
-                        insecure=scheme == "https")
-        await sender.connect()
+        sender = LocalLink(f"{scheme}://127.0.0.1:{args.port}", hub.code, args.name,
+                           insecure=scheme == "https")
+        await sender.get()
 
     # What we last pushed or received, so a phone's text landing on this
     # clipboard is not immediately bounced back to the phone.
-    echo = {"seq": None, "text": None, "image": None, "files": None}
+    echo = {"seq": None, "text": None, "image": None, "files": None, "busy": False}
 
     if want_hotkey:
         what = "whatever is selected" if not args.no_grab else "your clipboard"
@@ -191,6 +191,16 @@ async def cmd_serve(args):
         holding_ctrl = args.key.endswith("ctrl")
 
         async def trigger():
+            # the clipboard watcher stands aside, or the grab below would be
+            # sent twice: once by us and once more as a "new copy"
+            echo["busy"] = True
+            try:
+                await send_selection()
+            finally:
+                echo["seq"] = clipboard.sequence()
+                echo["busy"] = False
+
+        async def send_selection():
             debug(f"hotkey fired at {time.monotonic():.3f}")
             if not args.no_grab:
                 await asyncio.to_thread(clipboard.grab_selection, holding_ctrl)
@@ -199,10 +209,9 @@ async def cmd_serve(args):
                 print("  nothing selected and the clipboard is empty")
                 return
             if item["kind"] == "files":
-                for path in item["paths"]:
-                    p = Path(path)
-                    if not p.is_file():
-                        continue
+                files = [Path(x) for x in item["paths"] if Path(x).is_file()]
+                echo["files"] = tuple((str(f), f.stat().st_size, f.stat().st_mtime_ns) for f in files)
+                for p in files:
                     await sender.send_file(p, mime=guess_mime(p))
                     print(f"  sent {p.name} ({human(p.stat().st_size)})")
             elif item["kind"] == "image":
@@ -234,6 +243,8 @@ async def cmd_serve(args):
                 last_text = first["text"] if first and first["kind"] == "text" else None
             while True:
                 await asyncio.sleep(0.35)
+                if echo["busy"]:
+                    continue  # the hotkey is sending this one
                 seq = clipboard.sequence()
                 if state["paused"]:
                     last_seq = seq
@@ -311,21 +322,41 @@ async def cmd_serve(args):
 
     if sender:
         async def receive():
-            async for item in sender.listen(peers=True):
+            # The hub and this client share one process, but the socket can
+            # still drop: a laptop waking from sleep misses its keepalive. So
+            # this never ends; it rejoins and keeps going.
+            while True:
+                try:
+                    client = await sender.get()
+                    state["peers"] = [p.get("name") or "a device" for p in client.peers
+                                      if not p.get("local")]
+                    if tray: tray.refresh()
+                    async for item in client.listen(peers=True):
+                        try:
+                            await on_item(item)
+                        except Exception as exc:
+                            print(f"  could not take an incoming item: {exc}", flush=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    debug(f"local link dropped: {exc}")
+                await asyncio.sleep(1)
+
+        async def on_item(item):
                 who = item.get("from") or "a device"
                 if item.get("local"):
                     # `toss send` or the right-click menu on this same laptop.
                     # It went to the phone; it must not land back on this
                     # clipboard or in Downloads. Just say it went.
                     if item["kind"] == "peer":
-                        continue
+                        return
                     what = item.get("name") or preview(item.get("data") or "")
                     phones = ", ".join(state["peers"])
                     msg = (f"Sent {what} to {phones}" if phones
                            else f"{what} is waiting; it arrives when your phone opens toss")
                     print(f"  {msg}", flush=True)
                     if tray: tray.notify(msg)
-                    continue
+                    return
                 if item["kind"] == "peer":
                     if item["event"] == "joined":
                         state["peers"].append(who)
@@ -334,7 +365,7 @@ async def cmd_serve(args):
                         state["peers"].remove(who)
                     if tray: tray.refresh()
                     print(f"  {who} {'connected' if item['event'] == 'joined' else 'disconnected'}", flush=True)
-                    continue
+                    return
                 if item["kind"] == "text":
                     text = item["data"]
                     echo["text"] = text
@@ -346,8 +377,8 @@ async def cmd_serve(args):
                 else:
                     target = Path(args.inbox).expanduser()
                     target.mkdir(parents=True, exist_ok=True)
-                    dest = unique(target / item["name"])
-                    dest.write_bytes(item["bytes"])
+                    dest = unique(target / Path(item["name"] or "file").name)
+                    await asyncio.to_thread(dest.write_bytes, item["bytes"])
                     # A copied image becomes a pasteable image; anything else is
                     # put on the clipboard as a file, so Ctrl+V pastes it
                     # straight into a folder, an email or a chat.
@@ -372,6 +403,39 @@ async def cmd_serve(args):
         await server
     except asyncio.CancelledError:
         pass
+
+
+class LocalLink:
+    """The laptop's own connection to its hub, rejoined whenever it drops.
+    Everything that sends (hotkey, clipboard sync) goes through here, so a
+    dropped socket costs a reconnect, not a dead toss until restart."""
+
+    def __init__(self, url: str, code: str, name: str, insecure: bool = False):
+        self.url, self.code, self.name, self.insecure = url, code, name, insecure
+        self.client: Client | None = None
+        self.lock = asyncio.Lock()
+
+    async def get(self) -> Client:
+        async with self.lock:
+            if self.client and self.client.open:
+                return self.client
+            for attempt in range(40):
+                try:
+                    c = Client(self.url, self.code, name=self.name, insecure=self.insecure)
+                    await c.connect(timeout=5)
+                    self.client = c
+                    return c
+                except PermissionError:
+                    raise
+                except Exception:
+                    await asyncio.sleep(min(0.25 * (attempt + 1), 2))
+            raise ConnectionError("lost the connection to the local hub")
+
+    async def send_text(self, text: str, sync: bool = False):
+        return await (await self.get()).send_text(text, sync=sync)
+
+    async def send_file(self, path, **kw):
+        return await (await self.get()).send_file(path, **kw)
 
 
 def unique(path: Path) -> Path:

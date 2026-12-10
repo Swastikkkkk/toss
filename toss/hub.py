@@ -30,6 +30,7 @@ FAILED_LIMIT = 6                        # wrong codes allowed per address
 FAILED_WINDOW = 60                      # ...per this many seconds
 BACKLOG_BYTES = 80 * 1024 * 1024        # what waits for a phone that was asleep
 BACKLOG_AGE = 12 * 3600
+PEER_QUEUE_BYTES = 64 * 1024 * 1024    # a peer this far behind is dead, not slow
 
 
 def lan_ip() -> str:
@@ -86,6 +87,34 @@ class Peer:
 
     local: bool = False
     quiet: bool = False     # a one-shot sender (`toss send`): no joined/left noise
+    # Every peer gets its own outbox and writer, so a phone whose wifi dozed
+    # off cannot stall the laptop or the other devices while TCP gives up on it.
+    queue: asyncio.Queue = field(default_factory=asyncio.Queue)
+    queued: int = 0
+    writer: asyncio.Task | None = None
+
+    def push(self, raw: str) -> bool:
+        if self.queued + len(raw) > PEER_QUEUE_BYTES:
+            return False
+        self.queued += len(raw)
+        self.queue.put_nowait(raw)
+        return True
+
+    async def pump(self) -> None:
+        try:
+            while True:
+                raw = await self.queue.get()
+                self.queued -= len(raw)
+                await self.ws.send(raw)
+        except (websockets.ConnectionClosed, asyncio.CancelledError):
+            pass
+        except Exception:
+            pass
+        finally:
+            try:
+                await self.ws.close()
+            except Exception:
+                pass
 
     def public(self) -> dict:
         # local marks the laptop's own helpers (the hotkey/sync client and
@@ -104,7 +133,8 @@ class Hub:
         self.on_item = None  # optional callback for local listeners
         self.epoch = b64(os.urandom(6))
         self.seq = 0
-        self.backlog: list[tuple[int, float, str, str]] = []   # seq, time, sender name, raw
+        self.backlog: list[tuple[int, float, str, str]] = []   # seq, time, sender id, raw
+        self.backlog_bytes = 0
         self.bridge = None     # (port, token, host) for the iPhone Shortcuts bridge
         self.pair_link = None  # set by the cli; shown at /pair to localhost only
         import hashlib
@@ -214,35 +244,38 @@ class Hub:
         peer = Peer(id=b64(os.urandom(6)), name=str(msg.get("name") or "a device")[:40], ws=ws,
                     local=addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1"),
                     quiet=bool(msg.get("quiet")))
+        # who this device is across reconnects, so it is never replayed its own sends
+        device = str(msg.get("device") or peer.name)[:64]
+        peer.writer = asyncio.create_task(peer.pump())
         self.peers[peer.id] = peer
-        await ws.send(json.dumps({
+        peer.push(json.dumps({
             "t": "ready",
             "you": peer.public(),
             "fingerprint": self.fingerprint,
             "peers": [p.public() for p in self.peers.values() if p.id != peer.id and not p.quiet],
         }))
-        if not peer.quiet:
-            await self._broadcast({"t": "joined", "peer": peer.public()}, skip=peer.id)
         if self.bridge:
             port, tok, host = self.bridge
-            await ws.send(json.dumps({"t": "bridge", **seal(self.key, {"port": port, "token": tok, "host": host})}))
+            peer.push(json.dumps({"t": "bridge", **seal(self.key, {"port": port, "token": tok, "host": host})}))
 
         # A phone that was asleep or closed gets what it missed, like AirDrop
         # waiting for you to unlock. Still only ciphertext, only in memory.
+        # Queued before anything live, so it arrives in order.
         since = msg.get("since")
-        if isinstance(since, int) and msg.get("epoch") == self.epoch:
+        if isinstance(since, int) and not isinstance(since, bool) and msg.get("epoch") == self.epoch:
             for seq, _, sender, raw in list(self.backlog):
-                if seq > since and sender != peer.name:
-                    try:
-                        await ws.send(raw)
-                    except websockets.ConnectionClosed:
-                        break
+                if seq > since and sender != device and not peer.push(raw):
+                    break
+        if not peer.quiet:
+            self._broadcast({"t": "joined", "peer": peer.public()}, skip=peer.id)
 
         try:
             async for raw in ws:
                 try:
                     msg = json.loads(raw)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if not isinstance(msg, dict):
                     continue
                 kind = msg.get("t")
                 if kind in ("item", "chunk"):
@@ -252,18 +285,20 @@ class Hub:
                     msg["seq"] = self.seq
                     msg["epoch"] = self.epoch
                     raw_out = json.dumps(msg)
-                    self._remember(self.seq, peer.name, raw_out)
-                    await self._broadcast(msg, skip=peer.id)
+                    self._remember(self.seq, device, raw_out)
+                    self._broadcast_raw(raw_out, skip=peer.id)
                     if self.on_item and kind == "item":
                         self.on_item(msg)
                 elif kind == "ping":
-                    await ws.send(json.dumps({"t": "pong"}))
+                    peer.push('{"t": "pong"}')
         except websockets.ConnectionClosed:
             pass
         finally:
             self.peers.pop(peer.id, None)
+            if peer.writer:
+                peer.writer.cancel()
             if not peer.quiet:
-                await self._broadcast({"t": "left", "peer": peer.public()})
+                self._broadcast({"t": "left", "peer": peer.public()})
 
     def pair_fragment(self) -> str:
         """What goes after # in the QR link. It carries the stretched key as
@@ -278,22 +313,24 @@ class Hub:
     def _remember(self, seq: int, sender: str, raw: str) -> None:
         now = time.time()
         self.backlog.append((seq, now, sender, raw))
-        total = sum(len(r) for *_, r in self.backlog)
-        while self.backlog and (total > BACKLOG_BYTES or now - self.backlog[0][1] > BACKLOG_AGE):
-            total -= len(self.backlog.pop(0)[3])
+        self.backlog_bytes += len(raw)
+        while self.backlog and (self.backlog_bytes > BACKLOG_BYTES or now - self.backlog[0][1] > BACKLOG_AGE):
+            self.backlog_bytes -= len(self.backlog.pop(0)[3])
 
-    async def _broadcast(self, msg: dict, skip: str | None = None) -> None:
-        raw = json.dumps(msg)
-        dead = []
+    def _broadcast(self, msg: dict, skip: str | None = None) -> None:
+        self._broadcast_raw(json.dumps(msg), skip)
+
+    def _broadcast_raw(self, raw: str, skip: str | None = None) -> None:
+        """Hand the message to every peer's outbox. Never waits on a socket."""
         for pid, p in list(self.peers.items()):
             if pid == skip:
                 continue
-            try:
-                await p.ws.send(raw)
-            except Exception:
-                dead.append(pid)
-        for pid in dead:
-            self.peers.pop(pid, None)
+            if not p.push(raw):
+                # hopelessly behind: drop it, the page reconnects and catches
+                # up from the backlog
+                self.peers.pop(pid, None)
+                if p.writer:
+                    p.writer.cancel()
 
     # ---- lifecycle --------------------------------------------------------
 
